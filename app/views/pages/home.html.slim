@@ -90,7 +90,7 @@ div.home_landing_page
       .feature
         span.icon 🕓
         h3 Smart Timestamps
-        p (Coming soon) Customize start/end times for each video.
+        p Customize start/end times for each video.
       .feature
         span.icon 🗂
         h3 Combined Playlists
@@ -107,4 +107,7 @@ div.home_landing_page
   section.cta
     h2 Ready to make YouTube playlists fun again?
     = link_to "Try it now", favorite_playlists_path, class: "btn primary large"
-    p.small-text Its completely free — get started instantly.
+    p.small-text It’s completely free — get started instantly.
+    p.small-text.support-text
+      | If it makes your playlists better, you can support the project:
+      =< buy_me_a_coffee_link(class: "support-link")
