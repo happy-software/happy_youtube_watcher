@@ -91,7 +91,8 @@ GEM
     brakeman (8.1.1)
       racc
     builder (3.3.0)
-    byebug (12.0.0)
+    byebug (13.0.0)
+      reline (>= 0.6.0)
     capybara (3.40.0)
       addressable
       matrix
@@ -242,8 +243,6 @@ GEM
     nokogiri (1.19.7)
       mini_portile2 (~> 2.8.2)
       racc (~> 1.4)
-    nokogiri (1.19.7-x86_64-linux-gnu)
-      racc (~> 1.4)
     orm_adapter (0.5.0)
     ostruct (0.6.3)
     pg (1.5.9)
@@ -255,7 +254,6 @@ GEM
       prettyprint
     prettyprint (0.2.1)
     prism (2.1.0)
-    prism (2.1.0-x86_64-linux-gnu)
     public_suffix (7.1.0)
     puma (7.2.1)
       nio4r (~> 2.0)
@@ -494,7 +492,7 @@ DEPENDENCIES
   yt (~> 0.33)
 
 RUBY VERSION
-   ruby 4.0.9p0
+   ruby 4.1.0p0
 
 BUNDLED WITH
    2.3.13
