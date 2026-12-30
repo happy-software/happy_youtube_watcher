@@ -6,12 +6,54 @@ class PlaylistSnapshot < ApplicationRecord
   belongs_to :tracked_playlist, foreign_key: :playlist_id, primary_key: :playlist_id
   has_one :playlist_delta
 
+  after_create_commit :rebuild_search_entries
+
   BROKEN_STATUSES = ['Deleted video', 'Private video']
 
+  scope :newest_per_playlist, -> { where(id: select("DISTINCT ON (playlist_id) id").order(:playlist_id, created_at: :desc)) }
+
   def self.capture_all_tracked_playlists!
-    TrackedPlaylist.where(active: true).each do |tp|
-      tp.create_snapshot
-    rescue Yt::Errors::RequestError, Youtube::EtagFetchError => e
+    outcomes = Hash.new(0)
+
+    usage = Youtube::QuotaUsage.track do |current|
+      capture_tracked_playlists(outcomes)
+    rescue StandardError => e
+      # DailySnapshotWorker doesn't retry (a retry spends the quota again), so this alert is the only notice of the failure.
+      # Playlists the run didn't reach get picked up by the next day's run.
+      post_quota_usage(current, outcomes, error: e)
+      raise
+    end
+
+    post_quota_usage(usage, outcomes)
+  end
+
+  def self.post_quota_usage(usage, outcomes, error: nil)
+    crash = <<~CRASH if error
+      Daily snapshots crashed with #{error.class}: #{error.message}
+      It won't be retried. The next daily run picks up the playlists it didn't reach.
+    CRASH
+    message = <<~MESSAGE
+      #{crash}Daily snapshots used #{usage} of the YouTube API quota.
+      Playlists: #{outcomes[:fetched]} fetched (etag changed), #{outcomes[:rechecked]} availability re-checks, #{outcomes[:unchanged]} unchanged, #{outcomes[:failed]} deactivated after errors.
+    MESSAGE
+    Rails.logger.info(message)
+    YoutubeWatcher::Slacker.post_message(message, "#happy-alerts")
+  end
+
+  def self.capture_tracked_playlists(outcomes)
+    TrackedPlaylist.where(active: true).order(:id).each do |tp|
+      outcomes[tp.create_snapshot] += 1
+    rescue Yt::Errors::RequestError, Youtube::EtagFetchError, Youtube::QuotaExceededError => e
+      if Youtube::QuotaExceededError.match?(e)
+        # Every request after this fails too, so stop here instead of deactivating all the remaining playlists
+        YoutubeWatcher::Slacker.post_message(<<~MESSAGE, "#happy-alerts")
+          Ran out of YouTube API quota during the daily snapshots!
+          Stopped at playlist #{tp.playlist_id} (#{tp.name}). It and the playlists after it were skipped and will be retried on the next run.
+        MESSAGE
+        break
+      end
+      outcomes[:failed] += 1
+
       tp.active = false; tp.save!
       # Filtering backtrace gems and making the output to slack gigantic
       #   Note: this may cause 3rd party gem issues to get hidden though.
@@ -36,7 +78,15 @@ class PlaylistSnapshot < ApplicationRecord
   end
 
   def self.get_working_songs(playlist_items)
-    playlist_items.reject { |_, song| BROKEN_STATUSES.include?(song['title']) }
+    playlist_items.reject { |_, song| unavailable?(song) }
+  end
+
+  def self.unavailable?(song)
+    # Comparing the title is kind of brittle since someone could create a legitimate video with a title called:
+    #   - "Private video" or "Deleted video"
+    # The `Youtube::VideoAvailabilityChecker` service was created to check the status of the video using the API instead of
+    # trying to infer from the video title.
+    BROKEN_STATUSES.include?(song['title']) || song[Youtube::VideoAvailabilityChecker::REASON_KEY].present?
   end
 
   def shuffled_working_songs
@@ -57,13 +107,17 @@ class PlaylistSnapshot < ApplicationRecord
     playlist       = Yt::Playlist.new(id: playlist_id)
     all_songs      = playlist.playlist_items.where
     playlist_items = {}
+    song_count     = 0
 
     all_songs.each do |song|
+      song_count += 1
       song_id = song.snippet.data['resourceId']['videoId']
       playlist_items[song_id] = song.snippet.data
     end
+    # Yt pages through the playlist 50 items at a time, and even an empty playlist takes 1 request
+    Youtube::QuotaUsage.record('playlistItems', [(song_count / 50.0).ceil, 1].max)
 
-    playlist_items
+    Youtube::VideoAvailabilityChecker.annotate(playlist_items)
   end
 
   def self.in_diff_notification_deny_list?(tracked_playlist)
@@ -72,10 +126,9 @@ class PlaylistSnapshot < ApplicationRecord
     FavoritePlaylist.where(user_id: [1,2,4]).pluck(:tracked_playlist_id).exclude?(tracked_playlist.id)
   end
 
-  def self.playlist_etag_changed?(tracked_playlist)
-    current_etag = Youtube::PlaylistEtagFetcher.new(tracked_playlist.playlist_id).fetch
-    stored_etag  = tracked_playlist.playlist_snapshots.newest&.etag
+  private
 
-    current_etag != stored_etag
+  def rebuild_search_entries
+    VideoSearchEntry.rebuild_from(PlaylistSnapshot.where(id: id))
   end
 end

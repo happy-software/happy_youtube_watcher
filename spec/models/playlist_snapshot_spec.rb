@@ -1,6 +1,8 @@
 require 'rails_helper'
 
 RSpec.describe PlaylistSnapshot do
+  include ActiveSupport::Testing::TimeHelpers
+
   let(:song_data) do
     {
       'title'                  => 'song_1_title',
@@ -23,7 +25,7 @@ RSpec.describe PlaylistSnapshot do
 
     before do
       TrackedPlaylist.all.each(&:destroy)
-      TrackedPlaylist.create(playlist_id: 'playlist_id', name: 'channelname')
+      TrackedPlaylist.create(playlist_id: 'playlist_id', name: 'channelname', last_etag: etag1)
       PlaylistSnapshot.create(playlist_id: 'playlist_id', playlist_items: {}, etag: etag1)
       allow(described_class).to receive(:get_playlist_items_from_yt).and_return(mocked_yt_response)
       allow(PlaylistDifferenceRenderer).to receive(:post_diff)
@@ -58,9 +60,69 @@ RSpec.describe PlaylistSnapshot do
       subject
     end
 
+    it 'stores the new etag on the snapshot' do
+      subject
+      expect(PlaylistSnapshot.newest.etag).to eq(etag2)
+    end
+
+    it 'remembers the new etag on the tracked playlist' do
+      subject
+      expect(TrackedPlaylist.find_by(playlist_id: 'playlist_id').last_etag).to eq(etag2)
+    end
+
+    it 'posts how much YouTube API quota the run used to Slack' do
+      allow(described_class).to receive(:get_playlist_items_from_yt) do
+        Youtube::QuotaUsage.record('playlistItems', 3)
+        Youtube::QuotaUsage.record('videos', 2)
+        mocked_yt_response
+      end
+      allow(etag_fetcher_double).to receive(:fetch) do
+        Youtube::QuotaUsage.record('playlistItems')
+        etag2
+      end
+
+      subject
+
+      expect(YoutubeWatcher::Slacker).to have_received(:post_message)
+        .with(/used 6 units \(playlistItems: 4, videos: 2\).*1 fetched \(etag changed\), 0 availability re-checks, 0 unchanged/m, '#happy-alerts')
+    end
+
+    context 'when the run crashes with an unexpected error' do
+      before do
+        allow(described_class).to receive(:get_playlist_items_from_yt) do
+          Youtube::QuotaUsage.record('playlistItems', 5)
+          raise ActiveRecord::ConnectionTimeoutError
+        end
+      end
+
+      it 'posts the error and what the failed run used to Slack' do
+        expect { subject }.to raise_error(ActiveRecord::ConnectionTimeoutError)
+        expect(YoutubeWatcher::Slacker).to have_received(:post_message)
+          .with(/crashed with ActiveRecord::ConnectionTimeoutError.*won't be retried.*used 5 units/m, '#happy-alerts')
+      end
+    end
+
     context "when the etag hasn't changed" do
       let(:etag1) { 'same_etag' }
       let(:etag2) { 'same_etag' }
+
+      let(:tracked_playlist) { TrackedPlaylist.find_by(playlist_id: 'playlist_id') }
+      let(:check_day) do
+        (1..TrackedPlaylist::AVAILABILITY_CHECK_INTERVAL_DAYS).map { |offset| Date.current + offset }
+                                                                .find { |date| tracked_playlist.availability_check_due?(date) }
+      end
+
+      before do
+        travel_to check_day
+        allow(Youtube::VideoAvailabilityChecker).to receive(:annotate) { |items| items }
+      end
+
+      after { travel_back }
+
+      it "re-checks the videos in the last snapshot" do
+        expect(Youtube::VideoAvailabilityChecker).to receive(:annotate)
+        subject
+      end
 
       it "does not create a new snapshot" do
         expect { subject }.to_not change { PlaylistSnapshot.count }
@@ -69,6 +131,44 @@ RSpec.describe PlaylistSnapshot do
       it "does not post diff to slack" do
         expect(PlaylistDifferenceRenderer).not_to receive(:post_diff)
         subject
+      end
+
+      it "does not fetch the full playlist" do
+        expect(described_class).not_to receive(:get_playlist_items_from_yt)
+        subject
+      end
+
+      context 'when a video in the last snapshot has become unavailable' do
+        before do
+          # Time is frozen, so backdate it to keep it older than the snapshot the run creates
+          PlaylistSnapshot.create(playlist_id: 'playlist_id', playlist_items: mocked_yt_response, etag: etag1, created_at: 1.minute.ago)
+          allow(Youtube::VideoAvailabilityChecker).to receive(:annotate) do |items|
+            items.transform_values { |song| song.merge('unavailable_reason' => 'region_blocked') }
+          end
+        end
+
+        it 'creates a new snapshot without the video' do
+          expect { subject }.to change { PlaylistSnapshot.count }.by(1)
+          expect(PlaylistSnapshot.newest.playlist_items).to be_empty
+        end
+
+        it 'records the video as removed' do
+          subject
+          expect(PlaylistDelta.last.removed.map { |song| song['title'] }).to eq(['song_1_title'])
+        end
+      end
+
+      context "when it isn't the playlist's day to re-check videos" do
+        before { travel_to check_day + 1 }
+
+        it 'does not re-check the videos' do
+          expect(Youtube::VideoAvailabilityChecker).not_to receive(:annotate)
+          subject
+        end
+
+        it 'does not create a new snapshot' do
+          expect { subject }.to_not change { PlaylistSnapshot.count }
+        end
       end
     end
 
@@ -84,6 +184,18 @@ RSpec.describe PlaylistSnapshot do
 
       it 'does not create a new snapshot' do
         expect { subject }.not_to change { PlaylistSnapshot.count }
+      end
+
+      it 'remembers the new etag on the tracked playlist' do
+        subject
+        expect(TrackedPlaylist.find_by(playlist_id: 'playlist_id').last_etag).to eq(etag2)
+      end
+
+      it 'does not fetch the full playlist again on the next run' do
+        subject
+        allow(Youtube::VideoAvailabilityChecker).to receive(:annotate) { |items| items }
+        expect(described_class).not_to receive(:get_playlist_items_from_yt)
+        described_class.capture_all_tracked_playlists!
       end
     end
 
@@ -113,14 +225,62 @@ RSpec.describe PlaylistSnapshot do
         expect(TrackedPlaylist.find_by(playlist_id: 'playlist_id').active).to be false
       end
 
-      it 'posts an error alert to Slack' do
-        expect(YoutubeWatcher::Slacker).to receive(:post_message)
-          .with(anything, '#happy-alerts')
+      it 'keeps the old etag so the playlist gets fetched again' do
         subject
+        expect(TrackedPlaylist.find_by(playlist_id: 'playlist_id').last_etag).to eq(etag1)
+      end
+
+      it 'posts an error alert to Slack' do
+        subject
+        expect(YoutubeWatcher::Slacker).to have_received(:post_message)
+          .with(/There was a Yt::Errors::RequestError error/, '#happy-alerts').once
+      end
+
+      it 'counts the playlist as deactivated in the quota summary' do
+        subject
+        expect(YoutubeWatcher::Slacker).to have_received(:post_message).with(/1 deactivated after errors/, '#happy-alerts')
       end
 
       it 'does not raise an error' do
         expect { subject }.not_to raise_error
+      end
+    end
+
+    context 'when the YouTube API quota runs out' do
+      let(:quota_error) do
+        Yt::Errors::Forbidden.new({ response_body: { error: { errors: [{ reason: 'quotaExceeded' }] } } }.to_json)
+      end
+
+      before do
+        TrackedPlaylist.create(playlist_id: 'playlist_id_2', name: 'second playlist')
+        allow(described_class).to receive(:get_playlist_items_from_yt).and_raise(quota_error)
+        allow(YoutubeWatcher::Slacker).to receive(:post_message)
+      end
+
+      it 'leaves the playlists active' do
+        subject
+        expect(TrackedPlaylist.pluck(:active)).to all(be true)
+      end
+
+      it 'stops calling the YouTube API' do
+        expect(Youtube::PlaylistEtagFetcher).not_to receive(:new).with('playlist_id_2')
+        subject
+      end
+
+      it 'posts a single quota alert to Slack' do
+        subject
+        expect(YoutubeWatcher::Slacker).to have_received(:post_message).with(/Ran out of YouTube API quota/, '#happy-alerts').once
+      end
+
+      context 'when the etag lookup hits the quota' do
+        let(:etag_fetcher_double) { double }
+
+        before { allow(etag_fetcher_double).to receive(:fetch).and_raise(Youtube::QuotaExceededError) }
+
+        it 'leaves the playlist active' do
+          subject
+          expect(TrackedPlaylist.find_by(playlist_id: 'playlist_id').active).to be true
+        end
       end
     end
   end
@@ -156,6 +316,15 @@ RSpec.describe PlaylistSnapshot do
         'video2' => { 'title' => 'Private video' },
       }
       expect(described_class.get_working_songs(songs)).to be_empty
+    end
+
+    it 'filters out videos the videos API marked as unavailable' do
+      songs = {
+        'video1' => { 'title' => 'Normal Song' },
+        'video2' => { 'title' => 'Jailhouse Rock', 'unavailable_reason' => 'region_blocked' },
+        'video3' => { 'title' => 'Some Song', 'unavailable_reason' => 'private' },
+      }
+      expect(described_class.get_working_songs(songs).keys).to eq(['video1'])
     end
 
     it 'returns an empty hash when given an empty hash' do
